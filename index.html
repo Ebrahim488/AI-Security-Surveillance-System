@@ -1,0 +1,189 @@
+<!doctype html><html lang="en" dir="ltr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sentinel | Live monitoring</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1200px;padding:0 5%;background:#090f14;color:#eff5ff;font:17px Tahoma,Arial,sans-serif}header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}header{padding:26px 0;border-bottom:1px solid #29333e}b{letter-spacing:4px}i,em{color:#70f1bc;font-style:normal}small,footer,p{color:#a3b4be;line-height:1.9}main{display:grid;grid-template-columns:2fr 3fr;align-items:center;gap:6%;margin:9vh 0}h1{font-size:clamp(36px,4vw,63px);line-height:1.4;margin:16px 0}button{background:#70f1bc;color:#091912;padding:15px 30px;border:0;border-radius:10px;font:bold 17px Tahoma;cursor:pointer;margin:14px 0}button:disabled{opacity:.5}section{background:#111c25;border:1px solid #2a3b46;padding:16px;border-radius:20px}canvas{width:100%;display:block;margin:16px 0;border-radius:10px;background:repeating-radial-gradient(circle,#264248 0 1px,transparent 2px 45px),linear-gradient(45deg,#081117,#10292c)}.row{font-size:14px}strong{font:22px monospace;margin:6px;color:#70f1bc}footer{border-top:1px solid #29333e;padding:20px 0;font-size:13px}#msg{display:block} @media(max-width:800px){main{display:block;margin:26px 0}section{margin-top:22px}}
+.feed{position:relative;margin:16px 0}video{display:block;width:100%;border-radius:10px}video:not([src]){min-height:0}.feed canvas{position:absolute;inset:0;margin:0;height:100%;background:transparent}.feed.idle video{aspect-ratio:16/10;background:#0a151c}
+.feed.native video{display:none}.feed.native canvas{position:relative;height:auto}
+.insignia{display:flex;align-items:center;justify-content:center;gap:12px;width:min(60%,540px);margin-left:34.5%;min-height:max(9vh,86px);color:#70f1bc}
+.insignia svg{width:156px;height:46px;flex:none}
+.insignia::before,.insignia::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,transparent,#487267)}
+.insignia::after{transform:scaleX(-1)}
+main{margin-top:0}
+@media(max-width:800px){.insignia{width:100%;margin:0;min-height:78px}}
+</style>
+<header dir="ltr"><b><i>◈</i> SENTINEL</b><small id="mode">Connecting…</small></header>
+<div class="insignia">
+  <svg viewBox="0 0 156 46" role="img" aria-label="Sentinel winged shield with a star and rank chevrons">
+    <g id="sentinel-wing" fill="currentColor">
+      <path d="M0 6h55v6H9z"/>
+      <path d="M12 15h43v5H21z" opacity=".78"/>
+      <path d="M25 23h30l2 5H34z" opacity=".56"/>
+      <path d="M38 31h20l4 5H47z" opacity=".4"/>
+    </g>
+    <use href="#sentinel-wing" transform="translate(156 0) scale(-1 1)"/>
+    <path d="M78 1.5 97 6v13c0 11-8 19-19 25C67 38 59 30 59 19V6Z" fill="#102b29" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+    <path d="m78 6 2.6 5.6 6.2.7-4.6 4.2 1.3 6.1-5.5-3.1-5.5 3.1 1.3-6.1-4.6-4.2 6.2-.7Z" fill="#eff5ff"/>
+    <path d="m66 23 12 6 12-6M70 32l8 4 8-4" fill="none" stroke="currentColor" stroke-width="3"/>
+  </svg>
+</div>
+<main><article><em>● &nbsp; Local video analysis</em><h1>Track objects<br><em>in real time</em></h1>
+<p>Start the camera to see each detection with a bounding box, tracking ID and confidence score.</p>
+<label style="display:block"><input type="checkbox" id="native" checked> Local camera (OpenCV)</label><button id="toggle" disabled>Start camera</button><small id="msg" role="status">Camera off</small><small id="limits" style="display:block"></small></article>
+<section><div class="row"><span>Main camera</span><small id="rate" dir="ltr">CAM 01 &nbsp; / &nbsp; OFF</small></div>
+<small dir="ltr" id="window"></small><div class="feed idle"><video muted playsinline></video><canvas width="960" height="600"></canvas></div>
+<div class="row"><span>Military uniforms <strong>–</strong></span><span>Weapons <strong>–</strong></span><span>Vehicles <strong>–</strong></span></div></section></main>
+<footer><span>Video is processed locally without recording.</span><span>Verify detections before acting.</span></footer>
+<script>
+const q=s=>document.querySelector(s), video=q('video'), canvas=q('canvas'), ctx=canvas.getContext('2d'), button=q('button'), msg=q('#msg'), rate=q('#rate'), labels=['Uniform','Weapon','Vehicle']
+const target={Uniform:'Military uniform',Weapon:'Weapon',Vehicle:'Vehicle'}
+let ready=false,run=0
+fetch('/status').then(r=>r.json()).then(s=>{ready=s.ready;const t=s.thresholds;q('#limits').textContent='Uniform '+Math.round(t.Uniform*100)+'% / Weapon '+Math.round(t.Weapon*100)+'% / Vehicle '+Math.round(t.Vehicle*100)+'% | '+s.min_hits+' consecutive frames';q('#mode').textContent=s.status;button.disabled=!ready}).catch(()=>msg.textContent='Unable to connect to the server.')
+let controller
+function stop(){
+ controller?.abort();controller=null
+ q('#native').disabled=false
+ q('.feed').classList.remove('native')
+
+ q(".feed").classList.add("idle");run++;video.srcObject?.getTracks().forEach(t=>t.stop());video.srcObject=null
+ canvas.width=960;canvas.height=600;button.textContent='Start camera';msg.textContent='Camera off';rate.textContent='CAM 01 / OFF'
+ document.querySelectorAll('strong').forEach(e=>e.textContent='–')
+}
+window.addEventListener('pagehide',stop)
+async function directCamera(){
+ const id=++run
+ controller=new AbortController()
+ q('#native').disabled=true
+ button.disabled=false
+ button.textContent='Stop camera'
+ msg.textContent='Starting camera...'
+ const response=await fetch('/live',{method:'POST',headers:{'X-Camera':'start'},signal:controller.signal})
+ if(!response.ok)throw Error('camera')
+ const reader=response.body.getReader()
+ q('.feed').classList.add('native')
+ q("#window").textContent=''
+ let buffer=new Uint8Array(),last=0,count=0,shown=0,now=performance.now()
+ const history=[]
+ while(id===run){
+   const {value,done}=await reader.read()
+   if(done)throw Error('camera')
+   const joined=new Uint8Array(buffer.length+value.length)
+   joined.set(buffer);joined.set(value,buffer.length);buffer=joined
+   while(buffer.length>=8){
+     const dv=new DataView(buffer.buffer,buffer.byteOffset)
+     const size=dv.getUint32(0,true),end=8+size+dv.getUint32(4,true)
+     if(buffer.length<end)break
+     const {boxes,seq,elapsed,runs}=JSON.parse(new TextDecoder().decode(buffer.subarray(8,8+size)))
+     const image=await createImageBitmap(new Blob([buffer.subarray(8+size,end)],{type:'image/jpeg'}))
+     buffer=buffer.subarray(end)
+     if(id!==run){image.close();return}
+     if(canvas.width!==image.width){canvas.width=image.width;canvas.height=image.height}
+     ctx.drawImage(image,0,0);image.close()
+     shown++
+     if(seq===1){now=performance.now();last=elapsed;count=1;shown=0}
+     if(elapsed-last>=2){
+       const dt=elapsed-last
+       const fps=(seq-count)/dt
+       history.push([seq-count,dt])
+       if(history.length>30)history.shift()
+       const seconds=history.reduce((v,r)=>v+r[1],0)
+       const avg=history.reduce((v,r)=>v+r[0],0)/seconds
+       const rates=history.map(r=>r[0]/r[1])
+       rate.textContent='VIDEO '+(shown*1000/(performance.now()-now)).toFixed(1)+' FPS / AI '+fps.toFixed(1)+' FPS'
+       q('#window').textContent='AI '+seconds.toFixed(0)+'s | avg '+avg.toFixed(1)+' | min '+Math.min(...rates).toFixed(1)+' | max '+Math.max(...rates).toFixed(1)+' FPS'
+       now=performance.now();count=seq;last=elapsed;shown=0
+     }
+     msg.textContent='AI / '+seq+' frames'
+ document.querySelectorAll('strong').forEach((e,i)=>e.textContent=boxes.filter(b=>b[0]===labels[i]).length)
+ for(const [key,n,name,c,x,y,a,b] of boxes){
+ ctx.strokeStyle=ctx.fillStyle=['#70f1bc','#ff886e','#77caff'][labels.indexOf(key)]
+ ctx.lineWidth=3;ctx.font='bold 20px Arial';ctx.direction='ltr';ctx.strokeRect(x,y,a-x,b-y)
+ const tag=target[key]+' #'+n+' '+Math.round(c*100)+'%';ctx.fillText(tag,Math.max(2,Math.min(x,canvas.width-ctx.measureText(tag).width-4)),Math.max(22,y-5))
+ }
+ 
+   }
+ }
+}
+button.onclick=async()=>{
+ if(controller||video.srcObject)return stop()
+ if(q('#native').checked){
+   try{await directCamera()}catch(e){if(e.name!=='AbortError'){stop();msg.textContent='Camera unavailable. Try browser mode.'}}
+   return
+ }
+ q('#native').disabled=true
+ button.disabled=true
+ try{
+ const stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:960},frameRate:{ideal:30,max:30}},audio:false})
+ video.srcObject=stream;await video.play()
+ q(".feed").classList.remove("idle")
+ canvas.width=Math.min(640,video.videoWidth)
+ canvas.height=Math.round(canvas.width*video.videoHeight/video.videoWidth)
+ button.textContent='Stop camera';button.disabled=false
+ msg.textContent=ready?'Analysis active':'Preview only • Models unavailable'
+ const id=++run
+ const history=[]; q("#window").textContent=""
+ let pending=null, wake=null, sent=0, processed=0, start=performance.now(), frames=0, stale
+ const capture=document.createElement('canvas')
+ capture.width=canvas.width;capture.height=canvas.height
+ const input=capture.getContext('2d',{alpha:false})
+ let inflight=0,seq=0,latest=0
+ function tick(now,meta){
+   if(id!==run)return
+   frames++
+   if(inflight<3){
+     const n=++seq
+     inflight++
+     input.drawImage(video,0,0,canvas.width,canvas.height)
+     capture.toBlob(data=>{
+       inflight--
+       if(id!==run||!data||n<=latest)return
+       latest=n
+       pending=data
+       send()
+     },'image/jpeg',.88)
+   }
+   if(now-start>=2000){
+     const scale=1000/(now-start)
+     rate.textContent='VIDEO '+(frames*scale).toFixed(1)+' FPS  /  AI '+(processed*scale).toFixed(1)+' FPS'
+     history.push([processed,now-start])
+     if(history.length>30)history.shift()
+     const rates=history.map(([count,dt])=>count*1000/dt)
+     const seconds=history.reduce((sum,x)=>sum+x[1],0)/1000
+     const avg=history.reduce((sum,x)=>sum+x[0],0)/seconds
+     q("#window").textContent="AI "+seconds.toFixed(0)+"s | avg "+avg.toFixed(1)+" | min "+Math.min(...rates).toFixed(1)+" | max "+Math.max(...rates).toFixed(1)+" FPS"
+     frames=processed=0;start=now
+   }
+   video.requestVideoFrameCallback(tick)
+ }
+ video.requestVideoFrameCallback(tick)
+ const queue=[]
+ function send(){
+   if(!pending||queue.length>=2||id!==run)return
+   const blob=pending; pending=null
+   const task=fetch('/detect',{method:'POST',headers:{'X-Reset':sent++===0?'1':'0'},body:blob}).catch(()=>null)
+   queue.push(task)
+   if(wake){wake();wake=null}
+ }
+ while(id===run){
+ if(!queue.length)await new Promise(resolve=>{wake=resolve})
+ const r=await queue[0]
+ queue.shift()
+ if(id!==run)return
+ send()
+ if(!r?.ok)throw Error('detect')
+ const {boxes,runs}=await r.json();if(id!==run)return
+ processed++
+ ctx.clearRect(0,0,canvas.width,canvas.height)
+ clearTimeout(stale)
+ stale=setTimeout(()=>{if(id===run){ctx.clearRect(0,0,canvas.width,canvas.height);document.querySelectorAll("strong").forEach(e=>e.textContent="?")}},500)
+ msg.textContent="Frames analyzed • Uniforms "+runs.Uniform+" / Weapons "+runs.Weapon+" / Vehicles "+runs.Vehicle
+ document.querySelectorAll('strong').forEach((e,i)=>e.textContent=boxes.filter(b=>b[0]===labels[i]).length)
+ for(const [key,n,name,c,x,y,a,b] of boxes){
+ ctx.strokeStyle=ctx.fillStyle=['#70f1bc','#ff886e','#77caff'][labels.indexOf(key)]
+ ctx.lineWidth=3;ctx.font='bold 20px Arial';ctx.direction='ltr';ctx.strokeRect(x,y,a-x,b-y)
+ const tag=target[key]+' #'+n+' '+Math.round(c*100)+'%';ctx.fillText(tag,Math.max(2,Math.min(x,canvas.width-ctx.measureText(tag).width-4)),Math.max(22,y-5))
+ }
+ }
+ }catch(e){stop();msg.textContent=e.message==='detect'?'Frame analysis failed.':'Check the camera, browser permissions and server connection.'}
+ finally{button.disabled=false}
+}
+</script></html>

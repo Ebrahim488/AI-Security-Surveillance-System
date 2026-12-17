@@ -1,0 +1,271 @@
+import json
+import threading
+import time
+from collections import deque
+timings=deque(maxlen=500)
+thresholds = {"Uniform": .90, "Vehicle": .70, "Weapon": .85}
+MIN_HITS = 5
+raw_frames = dict.fromkeys(thresholds, 0)
+confirmed_frames = dict.fromkeys(thresholds, 0)
+lock = threading.Lock()
+
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = Path(__file__).resolve().parent
+IDS = {
+    "Uniform": "military-soldier/1",
+    "Weapon": "security-and-weapon-detection-d4ya2-yyieq-nuyqk-v1n7e/1",
+    "Vehicle": "toofan-llvuy/1",
+}
+models, trackers = {}, {}
+status = "GPU models offline"
+
+
+import ast
+import cv2
+import numpy as np
+import onnxruntime as ort
+from adapter import nvidia
+from tracking import MultiObjectTracker
+
+cache = ROOT / ".cache"
+runs = dict.fromkeys(IDS, 0)
+proof = {}
+vehicles = ["civilian aircraft", "civilian car", "drone", "military aircraft",
+            "military helicopter", "military tank", "military truck"]
+
+
+def load_models():
+    global status
+    index, gpu = nvidia()
+    cv2.setNumThreads(2)
+    fast = {"Review":"hadi17", "Weapon":"Weapon_half", "Vehicle":"Vehicle_half"}
+    missing = [n for n in IDS if not any((cache / (k + ".onnx")).is_file()
+                                        for k in (n, fast.get(n, n)))]
+    if missing:
+        raise SystemExit("Missing ONNX weights for " + ", ".join(missing)
+                         + ". Restore the private .cache folder or run download.py as described in README.md.")
+    for name in (*IDS, "Review"):
+        opts = ort.SessionOptions()
+        opts.enable_mem_pattern = False
+        opts.enable_profiling = True
+        opts.intra_op_num_threads = 1
+        opts.profile_file_prefix = str(cache / name)
+        opts.log_severity_level = 3
+        file = cache / (fast.get(name,name) + ".onnx")
+        if not file.exists():
+            if name=="Review": continue
+            file=cache/(name+".onnx")
+        session = ort.InferenceSession(str(file), opts,
+                    providers=[("DmlExecutionProvider", {"device_id": index})])
+        session.disable_fallback()
+        input_name = session.get_inputs()[0].name
+        y = session.run(None, {input_name: np.zeros((1,3,640,640), np.float32)})
+        profile = Path(session.end_profiling())
+        events = json.loads(profile.read_text())
+        proof[name] = sum(e.get("args", {}).get("provider") == "DmlExecutionProvider" for e in events)
+        print(name, [a.shape for a in y], proof[name], flush=True)
+        if not proof[name]:
+            raise RuntimeError("GPU execution unverified")
+        labels = vehicles if name == "Vehicle" else ast.literal_eval(session.get_modelmeta().custom_metadata_map["names"])
+        models[name] = session, input_name, labels
+    status = gpu + " / DirectML"
+
+
+bundle = None
+
+def load_bundle():
+    global bundle
+    path = cache / "combined.onnx"
+    if not path.exists() or list(models) != [*IDS,"Review"]:
+        return
+    opts=ort.SessionOptions()
+    opts.enable_mem_pattern=False
+    opts.enable_profiling=True
+    opts.profile_file_prefix=str(cache/"bundle")
+    opts.log_severity_level=3
+    session=ort.InferenceSession(str(path),opts,providers=[("DmlExecutionProvider",{"device_id":nvidia()[0]})])
+    session.disable_fallback()
+    key=session.get_inputs()[0].name
+    outputs=session.run(None,{key:np.zeros((1,3,640,640),np.float32)})
+    profile=json.loads(Path(session.end_profiling()).read_text())
+    proof["combined"]=sum(e.get("args",{}).get("provider")=="DmlExecutionProvider" for e in profile)
+    if not proof["combined"] or [o.shape for o in outputs]!=[(1,5,8400),(1,46,8400),(1,25200,12),(1,6,8400)]:
+        raise RuntimeError("Combined GPU verification failed")
+    bundle=session,key
+
+
+def forward(blob):
+    if bundle is None:
+        return {}
+    session,key=bundle
+    return dict(zip(models,session.run(None,{key:blob}),strict=True))
+
+
+def predict(name, blob, width, height, output=None):
+    session, key, labels = models[name]
+    out = output[0] if output is not None else session.run(None, {key: blob})[0][0]
+    if name == "Vehicle":
+        out=out[out[:,4]>=.25]
+        scores = out[:,5:] * out[:,4:5]
+    else:
+        out = out.T
+        scores = out[:,4:4+len(labels)]
+    conf = scores.max(axis=1)
+    eligible=conf>=.25
+    out=out[eligible]
+    conf=conf[eligible]
+    ids=scores[eligible].argmax(axis=1)
+    keep = conf >= .25
+    if name == "Review":
+        keep &= ids == 0
+    if name == "Weapon":
+        keep &= np.isin(ids, [2,3,5,6,8,9])
+    raw_frames[name] = raw_frames.get(name,0) + int(keep.any())
+    keep &= conf >= thresholds.get(name,.65)
+    rects = out[keep,:4].copy()
+    rects[:,:2] -= rects[:,2:] / 2
+    rects *= np.array([width,height,width,height]) / 640
+    ids, conf = ids[keep], conf[keep]
+    results = []
+    if len(rects):
+        for i in cv2.dnn.NMSBoxesBatched(rects.tolist(),conf.tolist(),ids.tolist(),.249,.45):
+            x,y,w,h = rects[i].tolist()
+            results.append({"class":labels[int(ids[i])],"confidence":float(conf[i]),"bbox":[x,y,x+w,y+h]})
+    runs[name] = runs.get(name,0)+1
+    return results
+
+
+def update_tracks(tracker, detections):
+    tracker.predict()
+    tracker.update(detections)
+    for t in tracker.tracks:
+        t.streak = 0 if t.lost else getattr(t, "streak", 0) + 1
+    return [t for t in tracker.tracks if t.streak]
+
+
+def detect(data, reset):
+    start=time.perf_counter()
+    frame = data if isinstance(data,np.ndarray) else cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise ValueError()
+    if reset:
+        trackers.clear()
+    blob = cv2.dnn.blobFromImage(frame,1/255,(640,640),swapRB=True)
+    boxes = []
+    t1=time.perf_counter()
+    outputs=forward(blob)
+    t2=time.perf_counter()
+    for name in IDS:
+        if name not in trackers:
+            trackers[name] = MultiObjectTracker(name)
+        tracker = trackers[name]
+        visible = update_tracks(tracker, predict(name, blob, frame.shape[1], frame.shape[0],outputs.get(name)))
+        before = len(boxes)
+        for t in visible:
+            if t.streak >= MIN_HITS and t.confidence >= thresholds[name]:
+                boxes.append([name, t.track_id, name, float(t.confidence), *t.bbox.tolist()])
+        confirmed_frames[name] = confirmed_frames.get(name,0)+int(len(boxes)>before)
+    timings.append([1000*(t1-start),1000*(t2-t1),1000*(time.perf_counter()-t2)])
+    return dict(boxes=boxes, runs=runs.copy())
+
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def reply(self, value, code=200):
+        html = isinstance(value, bytes)
+        body = value if html else json.dumps(value).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/":
+            self.reply((ROOT / "index.html").read_bytes())
+        elif self.path == "/status":
+            self.reply(dict(ms=np.mean(list(timings),axis=0).tolist() if timings else [],status=status, ready=IDS.keys()<=models.keys(),min_hits=MIN_HITS,runs=runs,thresholds=thresholds,gpu_events=proof,raw=raw_frames,confirmed=confirmed_frames))
+        else:
+            self.send_error(404)
+
+    def log_request(self, code="-", size="-"):
+        if code != 200:
+            super().log_request(code,size)
+
+    def stream(self):
+        import struct
+        if not lock.acquire(False):
+            return self.send_error(409)
+        camera = None
+        try:
+            camera = cv2.VideoCapture(0,cv2.CAP_DSHOW)
+            camera.set(cv2.CAP_PROP_FRAME_WIDTH,640)
+            camera.set(cv2.CAP_PROP_FRAME_HEIGHT,480)
+            camera.set(cv2.CAP_PROP_FPS,30)
+            if not camera.isOpened():
+                return self.send_error(503)
+            self.send_response(200)
+            self.send_header("Content-Type","application/octet-stream")
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Connection","close")
+            self.end_headers()
+            self.close_connection = True
+            self.connection.settimeout(3)
+            start=time.perf_counter()
+            i=0
+            while True:
+                ok,frame=camera.read()
+                if not ok:break
+                result=detect(frame,i==0)
+                i+=1
+                result["elapsed"]=time.perf_counter()-start
+                result["seq"]=i
+                meta=json.dumps(result).encode()
+                ok,jpg=cv2.imencode(".jpg",frame,[cv2.IMWRITE_JPEG_QUALITY,85])
+                if not ok:break
+                self.wfile.write(struct.pack("<II",len(meta),jpg.size)+meta+jpg.tobytes())
+        except (ConnectionError,TimeoutError):
+            pass
+        finally:
+            if camera is not None:camera.release()
+            lock.release()
+
+    def do_POST(self):
+        if (self.path=="/live" and self.headers.get("Origin")=="http://127.0.0.1:8765"
+                and self.headers.get("Host")=="127.0.0.1:8765" and self.headers.get("X-Camera")=="start"):
+            return self.stream()
+        if self.path != "/detect" or self.headers.get("Origin") != "http://127.0.0.1:8765":
+            return self.send_error(403)
+        if not IDS.keys()<=models.keys():
+            return self.reply([], 503)
+        try:
+            size = int(self.headers["Content-Length"])
+            if not 0 < size <= 2000000:
+                return self.send_error(413)
+            data = self.rfile.read(size)
+            with lock:
+                self.reply(detect(data, self.headers.get("X-Reset") == "1"))
+        except Exception as exc:
+            self.reply({"error": type(exc).__name__}, 500)
+
+
+if __name__ == "__main__":
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+    except OSError as exc:
+        raise SystemExit(f"Cannot use 127.0.0.1:8765 ({exc}). Stop any previous server before starting a new one.")
+    with server:
+        load_models()
+        load_bundle()
+        print(status, "http://127.0.0.1:8765", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass

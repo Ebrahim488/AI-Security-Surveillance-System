@@ -1,0 +1,9 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/.gpu/Scripts/python.exe",
+  "files.watcherExclude": {
+    "**/.cache/**": true,
+    "**/.gpu/**": true,
+    "**/.train/**": true,
+    "**/wheels/**": true
+  }
+}
