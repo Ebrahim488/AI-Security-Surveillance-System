@@ -1,3 +1,31 @@
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent
+
+
+def use_project_python():
+    """VS Code's Run Python File can use a previously selected system interpreter."""
+    env = ROOT / ".gpu"
+    if Path(sys.prefix).resolve() == env.resolve():
+        return
+    python = env / "Scripts" / "python.exe"
+    if not python.is_file():
+        raise SystemExit("Sentinel environment missing. Run .\\setup.cmd in the project folder first.")
+
+    import subprocess
+    print(f"Starting Sentinel with {python}", flush=True)
+    try:
+        result = subprocess.run([str(python), "-u", str(ROOT / "app.py"), *sys.argv[1:]], cwd=ROOT)
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    raise SystemExit(result.returncode)
+
+
+if __name__ == "__main__":
+    use_project_python()
+
+
 import json
 import threading
 import time
@@ -9,13 +37,12 @@ raw_frames = dict.fromkeys(thresholds, 0)
 confirmed_frames = dict.fromkeys(thresholds, 0)
 lock = threading.Lock()
 
-from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ROOT = Path(__file__).resolve().parent
 IDS = {
     "Uniform": "military-soldier/1",
     "Weapon": "security-and-weapon-detection-d4ya2-yyieq-nuyqk-v1n7e/1",
+    
     "Vehicle": "toofan-llvuy/1",
 }
 models, trackers = {}, {}
@@ -256,11 +283,16 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"error": type(exc).__name__}, 500)
 
 
+class SentinelServer(ThreadingHTTPServer):
+    # Windows can otherwise let two HTTP servers bind the same port.
+    allow_reuse_address = False
+
+
 if __name__ == "__main__":
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+        server = SentinelServer(("127.0.0.1", 8765), Handler)
     except OSError as exc:
-        raise SystemExit(f"Cannot use 127.0.0.1:8765 ({exc}). Stop any previous server before starting a new one.")
+        raise SystemExit(f"Cannot use port 8765 ({exc}). If Sentinel is already running, open http://127.0.0.1:8765/ or stop it before restarting.")
     with server:
         load_models()
         load_bundle()
@@ -269,3 +301,4 @@ if __name__ == "__main__":
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+
