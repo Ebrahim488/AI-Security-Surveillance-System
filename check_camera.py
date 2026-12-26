@@ -1,19 +1,31 @@
-import cv2
+"""Measure an active Sentinel stream without acquiring the webcam twice."""
 import json
-import urllib.request as http
+import time
+from pathlib import Path
 
-base = "http://127.0.0.1:8765"
-camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-try:
-    for i in range(8):
-        ok, frame = camera.read()
-        assert ok, "No camera frame"
-        if i < 5:
+stats = Path(__file__).resolve().parent / ".cache/live_stats.json"
+first = None
+deadline = time.monotonic() + 16
+while time.monotonic() < deadline:
+    time.sleep(.25)
+    if not stats.exists():
+        continue
+    current = json.loads(stats.read_text())
+    if time.time() - current["timestamp"] > 3:
+        continue
+    if first is None or current["seq"] < first["seq"]:
+        first = current
+    frames = current["seq"] - first["seq"]
+    if frames >= 240:
+        seconds = current["elapsed"] - first["elapsed"]
+        if seconds <= 0:
+            first = current
             continue
-        data = cv2.imencode(".jpg",frame)[1].tobytes()
-        req = http.Request(base+"/detect",data,{"Origin":base,"Content-Type":"image/jpeg","X-Reset":str(int(i==5))})
-        with http.urlopen(req, timeout=30) as response:
-            result=json.load(response)
-            print(frame.shape, result["runs"],len(result["boxes"]))
-finally:
-    camera.release()
+        print(current["device"], "Stream FPS", round(frames/seconds, 2))
+        for name in ("Uniform", "Weapon", "Vehicle"):
+            count = current["runs"][name] - first["runs"][name]
+            assert current["gpu_events"][name] and count == frames, name
+            print(name, count, "frames", round(count/seconds, 2), "FPS")
+        break
+else:
+    raise SystemExit("No sustained stream. Start Local camera in Sentinel and retry.")

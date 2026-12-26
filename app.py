@@ -199,6 +199,41 @@ def detect(data, reset):
 
 
 
+camera_lock = threading.Lock()
+
+
+def capture_frames(frames, stop):
+    """Only this thread touches DirectShow, including release after a blocked read."""
+    import queue
+    camera = None
+    try:
+        camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+        if not camera.isOpened():
+            return
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        camera.set(cv2.CAP_PROP_FPS, 30)
+        while not stop.is_set():
+            ok, frame = camera.read()
+            if not ok:
+                break
+            try:
+                frames.put_nowait(frame)
+            except queue.Full:
+                # Drop stale frames instead of building up video latency.
+                try:
+                    frames.get_nowait()
+                except queue.Empty:
+                    pass
+                frames.put_nowait(frame)
+    finally:
+        if camera is not None:
+            camera.release()
+        camera_lock.release()
+        if not frames.full():
+            frames.put_nowait(None)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
@@ -227,16 +262,21 @@ class Handler(BaseHTTPRequestHandler):
             super().log_request(code,size)
 
     def stream(self):
-        import struct
-        if not lock.acquire(False):
+        import struct, queue
+        if not lock.acquire(timeout=1):
             return self.send_error(409)
-        camera = None
+        frames = queue.Queue(maxsize=1)
+        stop = threading.Event()
+        worker = threading.Thread(target=capture_frames, args=(frames, stop), daemon=True)
         try:
-            camera = cv2.VideoCapture(0,cv2.CAP_DSHOW)
-            camera.set(cv2.CAP_PROP_FRAME_WIDTH,640)
-            camera.set(cv2.CAP_PROP_FRAME_HEIGHT,480)
-            camera.set(cv2.CAP_PROP_FPS,30)
-            if not camera.isOpened():
+            if not camera_lock.acquire(timeout=1):
+                return self.send_error(409)
+            worker.start()
+            try:
+                frame = frames.get(timeout=8)
+            except queue.Empty:
+                return self.send_error(504)
+            if frame is None:
                 return self.send_error(503)
             self.send_response(200)
             self.send_header("Content-Type","application/octet-stream")
@@ -247,9 +287,7 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.settimeout(3)
             start=time.perf_counter()
             i=0
-            while True:
-                ok,frame=camera.read()
-                if not ok:break
+            while frame is not None:
                 result=detect(frame,i==0)
                 i+=1
                 result["elapsed"]=time.perf_counter()-start
@@ -258,10 +296,25 @@ class Handler(BaseHTTPRequestHandler):
                 ok,jpg=cv2.imencode(".jpg",frame,[cv2.IMWRITE_JPEG_QUALITY,85])
                 if not ok:break
                 self.wfile.write(struct.pack("<II",len(meta),jpg.size)+meta+jpg.tobytes())
+                if i % 60 == 0:
+                    stats = dict(seq=i, elapsed=result["elapsed"], runs=result["runs"],
+                                 gpu_events=proof, device=status, timestamp=time.time())
+                    try:
+                        tmp = cache / "live_stats.tmp"
+                        tmp.write_text(json.dumps(stats))
+                        tmp.replace(cache / "live_stats.json")
+                    except OSError:
+                        pass
+                try:
+                    frame = frames.get(timeout=3)
+                except queue.Empty:
+                    break
         except (ConnectionError,TimeoutError):
             pass
         finally:
-            if camera is not None:camera.release()
+            stop.set()
+            if worker.ident is not None:
+                worker.join(timeout=.4)
             lock.release()
 
     def do_POST(self):

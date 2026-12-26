@@ -58,6 +58,8 @@ async function directCamera(){
  button.textContent='Stop camera'
  msg.textContent='Starting camera...'
  const response=await fetch('/live',{method:'POST',headers:{'X-Camera':'start'},signal:controller.signal})
+ if(response.status===409)throw Error('busy')
+ if(response.status===504)throw Error('timeout')
  if(!response.ok)throw Error('camera')
  const reader=response.body.getReader()
  q('.feed').classList.add('native')
@@ -111,7 +113,7 @@ async function directCamera(){
 button.onclick=async()=>{
  if(controller||video.srcObject)return stop()
  if(q('#native').checked){
-   try{await directCamera()}catch(e){if(e.name!=='AbortError'){stop();msg.textContent='Camera unavailable. Try browser mode.'}}
+   try{await directCamera()}catch(e){if(e.name!=='AbortError'){stop();msg.textContent=({busy:'Camera busy. Stop the other stream and retry.',timeout:'Camera timed out. Close other camera apps and retry.'})[e.message]||'Camera unavailable. Try browser mode.'}}
    return
  }
  q('#native').disabled=true
