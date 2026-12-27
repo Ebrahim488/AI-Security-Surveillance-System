@@ -2,7 +2,7 @@
 
 Sentinel is a local Windows webcam application. It shows bounding boxes, track IDs and confidence scores for three categories. The English interface includes a winged shield and a live readout of video and inference frame rates.
 
-| Display label | Minimum confidence | Consecutive frames |
+| Display label | Minimum confidence | Consecutive AI samples |
 | --- | ---: | ---: |
 | Military uniform | 90% | 5 |
 | Weapon | 85% | 5 |
@@ -46,6 +46,12 @@ Press **F5** for the **Sentinel** configuration or run `.\start.cmd`. Only one s
 ```
 
 The first test checks that a missed frame resets the confirmation streak. The second runs synthetic frames through the detectors on DirectML without accessing the webcam. Neither measures accuracy. With the server running, [status](http://127.0.0.1:8765/status) reports GPU events, confidence cutoffs and inference counters.
+
+## Live camera performance
+
+The preview runs independently of inference. At 30 video FPS, each detector normally processes 6 samples per second (frames 1, 6, 11 and so on). If inference is still busy, the local stream skips the next sample to avoid a backlog. Five positive samples span about 0.67 seconds at this rate. Brief events may be missed.
+
+With Local camera running, use `python check_camera.py` in the project environment to compare video FPS and per-model GPU inference rates.
 
 ## Project map
 

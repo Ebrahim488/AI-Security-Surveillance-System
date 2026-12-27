@@ -202,6 +202,8 @@ def detect(data, reset):
 camera_lock = threading.Lock()
 
 
+ANALYSIS_STRIDE = 5
+
 def capture_frames(frames, stop):
     """Only this thread touches DirectShow, including release after a blocked read."""
     import queue
@@ -263,8 +265,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream(self):
         import struct, queue
+        from concurrent.futures import ThreadPoolExecutor
         if not lock.acquire(timeout=1):
             return self.send_error(409)
+        pool = ThreadPoolExecutor(max_workers=1)
         frames = queue.Queue(maxsize=1)
         stop = threading.Event()
         worker = threading.Thread(target=capture_frames, args=(frames, stop), daemon=True)
@@ -286,10 +290,23 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.connection.settimeout(3)
             start=time.perf_counter()
-            i=0
+            i = analyzed = source = 0
+            pending = None
+            latest = dict(boxes=[], runs=runs.copy())
             while frame is not None:
-                result=detect(frame,i==0)
-                i+=1
+                i += 1
+                if pending is not None and pending.done():
+                    latest = pending.result()
+                    analyzed += 1
+                    source = submitted
+                    pending = None
+                # Never queue work behind a slow inference.
+                if pending is None and (i-1) % ANALYSIS_STRIDE == 0:
+                    submitted = i
+                    pending = pool.submit(detect, frame, analyzed == 0)
+                result = dict(latest, analyzed=analyzed, source=source)
+                if i-source > 15:
+                    result["boxes"] = []
                 result["elapsed"]=time.perf_counter()-start
                 result["seq"]=i
                 meta=json.dumps(result).encode()
@@ -297,7 +314,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not ok:break
                 self.wfile.write(struct.pack("<II",len(meta),jpg.size)+meta+jpg.tobytes())
                 if i % 60 == 0:
-                    stats = dict(seq=i, elapsed=result["elapsed"], runs=result["runs"],
+                    stats = dict(seq=i, analyzed=analyzed, source=source, elapsed=result["elapsed"], runs=result["runs"],
                                  gpu_events=proof, device=status, timestamp=time.time())
                     try:
                         tmp = cache / "live_stats.tmp"
@@ -313,6 +330,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             stop.set()
+            pool.shutdown(wait=True)
             if worker.ident is not None:
                 worker.join(timeout=.4)
             lock.release()

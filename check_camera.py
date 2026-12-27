@@ -22,9 +22,12 @@ while time.monotonic() < deadline:
             first = current
             continue
         print(current["device"], "Stream FPS", round(frames/seconds, 2))
+        analyzed = current["analyzed"] - first["analyzed"]
+        assert abs(analyzed - frames / 5) <= 1, (analyzed, frames)
+        assert (current["source"] - 1) % 5 == 0, current["source"]
         for name in ("Uniform", "Weapon", "Vehicle"):
             count = current["runs"][name] - first["runs"][name]
-            assert current["gpu_events"][name] and count == frames, name
+            assert current["gpu_events"][name] and count == analyzed, name
             print(name, count, "frames", round(count/seconds, 2), "FPS")
         break
 else:

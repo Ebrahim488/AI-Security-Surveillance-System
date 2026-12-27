@@ -38,7 +38,7 @@ main{margin-top:0}
 const q=s=>document.querySelector(s), video=q('video'), canvas=q('canvas'), ctx=canvas.getContext('2d'), button=q('button'), msg=q('#msg'), rate=q('#rate'), labels=['Uniform','Weapon','Vehicle']
 const target={Uniform:'Military uniform',Weapon:'Weapon',Vehicle:'Vehicle'}
 let ready=false,run=0
-fetch('/status').then(r=>r.json()).then(s=>{ready=s.ready;const t=s.thresholds;q('#limits').textContent='Uniform '+Math.round(t.Uniform*100)+'% / Weapon '+Math.round(t.Weapon*100)+'% / Vehicle '+Math.round(t.Vehicle*100)+'% | '+s.min_hits+' consecutive frames';q('#mode').textContent=s.status;button.disabled=!ready}).catch(()=>msg.textContent='Unable to connect to the server.')
+fetch('/status').then(r=>r.json()).then(s=>{ready=s.ready;const t=s.thresholds;q('#limits').textContent='Uniform '+Math.round(t.Uniform*100)+'% / Weapon '+Math.round(t.Weapon*100)+'% / Vehicle '+Math.round(t.Vehicle*100)+'% | '+s.min_hits+' consecutive AI samples';q('#mode').textContent=s.status;button.disabled=!ready}).catch(()=>msg.textContent='Unable to connect to the server.')
 let controller
 function stop(){
  controller?.abort();controller=null
@@ -75,7 +75,7 @@ async function directCamera(){
      const dv=new DataView(buffer.buffer,buffer.byteOffset)
      const size=dv.getUint32(0,true),end=8+size+dv.getUint32(4,true)
      if(buffer.length<end)break
-     const {boxes,seq,elapsed,runs}=JSON.parse(new TextDecoder().decode(buffer.subarray(8,8+size)))
+     const {boxes,seq,analyzed,elapsed,runs}=JSON.parse(new TextDecoder().decode(buffer.subarray(8,8+size)))
      const image=await createImageBitmap(new Blob([buffer.subarray(8+size,end)],{type:'image/jpeg'}))
      buffer=buffer.subarray(end)
      if(id!==run){image.close();return}
@@ -86,20 +86,20 @@ async function directCamera(){
      ctx.restore()
      image.close()
      shown++
-     if(seq===1){now=performance.now();last=elapsed;count=1;shown=0}
+     if(seq===1){now=performance.now();last=elapsed;count=0;shown=0}
      if(elapsed-last>=2){
        const dt=elapsed-last
-       const fps=(seq-count)/dt
-       history.push([seq-count,dt])
+       const fps=(analyzed-count)/dt
+       history.push([analyzed-count,dt])
        if(history.length>30)history.shift()
        const seconds=history.reduce((v,r)=>v+r[1],0)
        const avg=history.reduce((v,r)=>v+r[0],0)/seconds
        const rates=history.map(r=>r[0]/r[1])
        rate.textContent='VIDEO '+(shown*1000/(performance.now()-now)).toFixed(1)+' FPS / AI '+fps.toFixed(1)+' FPS'
        q('#window').textContent='AI '+seconds.toFixed(0)+'s | avg '+avg.toFixed(1)+' | min '+Math.min(...rates).toFixed(1)+' | max '+Math.max(...rates).toFixed(1)+' FPS'
-       now=performance.now();count=seq;last=elapsed;shown=0
+       now=performance.now();count=analyzed;last=elapsed;shown=0
      }
-     msg.textContent='AI / '+seq+' frames'
+     msg.textContent='AI every 5th frame | '+analyzed+' analyzed / '+seq+' video'
  document.querySelectorAll('strong').forEach((e,i)=>e.textContent=boxes.filter(b=>b[0]===labels[i]).length)
  for(const [key,n,name,c,x,y,a,b] of boxes){
  ctx.strokeStyle=ctx.fillStyle=['#70f1bc','#ff886e','#77caff'][labels.indexOf(key)]
@@ -136,8 +136,8 @@ button.onclick=async()=>{
  function tick(now,meta){
    if(id!==run)return
    frames++
-   if(inflight<3){
-     const n=++seq
+   if(seq++ % 5 === 0 && inflight<3){
+     const n=seq
      inflight++
      input.drawImage(video,0,0,canvas.width,canvas.height)
      capture.toBlob(data=>{
@@ -182,7 +182,7 @@ button.onclick=async()=>{
  ctx.clearRect(0,0,canvas.width,canvas.height)
  clearTimeout(stale)
  stale=setTimeout(()=>{if(id===run){ctx.clearRect(0,0,canvas.width,canvas.height);document.querySelectorAll("strong").forEach(e=>e.textContent="?")}},500)
- msg.textContent="Frames analyzed • Uniforms "+runs.Uniform+" / Weapons "+runs.Weapon+" / Vehicles "+runs.Vehicle
+ msg.textContent="AI every 5th frame • Uniforms "+runs.Uniform+" / Weapons "+runs.Weapon+" / Vehicles "+runs.Vehicle
  document.querySelectorAll('strong').forEach((e,i)=>e.textContent=boxes.filter(b=>b[0]===labels[i]).length)
  for(const [key,n,name,c,x,y,a,b] of boxes){
  ctx.strokeStyle=ctx.fillStyle=['#70f1bc','#ff886e','#77caff'][labels.indexOf(key)]
